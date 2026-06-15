@@ -1,0 +1,158 @@
+import requests
+import urllib.parse
+import random
+import os
+import uuid
+import time
+from io import BytesIO
+from PIL import Image
+
+from base_plugin import BasePlugin, HookResult, HookStrategy
+from android_utils import log, run_on_ui_thread
+from client_utils import run_on_queue, send_message, get_send_messages_helper
+from org.telegram.messenger import ApplicationLoader
+from java.io import File
+from ui.bulletin import BulletinHelper
+
+import threading
+import traceback
+
+def trans_en(txt):
+    try:
+        enc = urllib.parse.quote_plus(txt)
+        url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q={enc}"
+        r = requests.get(url, timeout=10)
+        r.raise_for_status()
+        res = r.json()
+        return res[0][0][0] if res and res[0] and res[0][0] else None
+    except Exception as e:
+        log(f"trns fail: {e}")
+        return None
+
+def gen_img(txt):
+    txt2 = trans_en(txt)
+    if not txt2:
+        return None, "no trns"
+
+    if len(txt2) > 200:
+        txt2 = txt2[:200]
+
+    tg = f"#v{random.randint(1000,9999)}"
+    q = urllib.parse.quote_plus(f"{txt2} {tg}")
+    link = f"https://image.pollinations.ai/prompt/{q}"
+
+    try:
+        r = requests.get(link, stream=1, timeout=30)
+        r.raise_for_status()
+
+        b = BytesIO()
+        for c in r.iter_content(8192): b.write(c)
+        b.seek(0)
+
+        im = Image.open(b)
+        w,h = im.size
+        ch = int(h * .92)
+        crop = im.crop((0, 0, w, ch))
+
+        out = BytesIO()
+        crop.save(out, format="JPEG")
+        return out.getvalue(), None
+    except Exception as e:
+        log(f"img gen err: {e}")
+        return None, str(e)
+
+class AIAIPlugin(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self.tmp = None
+
+    def on_plugin_load(self):
+        self.add_on_send_message_hook()
+        self.tmp = self._make_tmp()
+        if self.tmp:
+            log("[AIGen] ok")
+        else:
+            log("[AIGen] no tmp dir")
+
+    def _make_tmp(self):
+        try:
+            d = ApplicationLoader.getFilesDirFixed()
+            if not d: return None
+            p = File(d, "ai_generated_images")
+            if not p.exists() and not p.mkdirs(): return None
+            return p
+        except Exception as e:
+            log(f"[AIGen] tmp err: {e}")
+            return None
+
+    def _del_later(self, p, t=30):
+        def go():
+            try:
+                time.sleep(t)
+                if os.path.exists(p): os.remove(p)
+            except Exception as e:
+                log(f"del err: {e}")
+        threading.Thread(target=go, daemon=1).start()
+
+    def on_send_message_hook(self, account, params) -> HookStrategy:
+        if not hasattr(params, 'message') or not isinstance(params.message, str):
+            return HookResult()
+
+        msg = params.message.strip()
+        if msg.lower().startswith(".img "):
+            t = msg[5:].strip()
+            if not t:
+                params.message = "Usage: .img [your image prompt]"
+                return HookResult(strategy=HookStrategy.MODIFY, params=params)
+
+            run_on_ui_thread(lambda: BulletinHelper.show_info("Generating..."))
+            run_on_queue(lambda: self._go_gen(t, params.peer))
+            return HookResult(strategy=HookStrategy.CANCEL)
+
+        return HookResult()
+
+    def _go_gen(self, prompt, peer):
+        img, err = gen_img(prompt)
+
+        def done():
+            if img:
+                try:
+                    p = None
+                    if self.tmp:
+                        name = f"ai_image_{uuid.uuid4()}.jpg"
+                        f = File(self.tmp, name)
+                        p = f.getAbsolutePath()
+
+                        with open(p, 'wb') as x: x.write(img)
+
+                        h = get_send_messages_helper()
+                        ph = h.generatePhotoSizes(p, None)
+
+                        if ph:
+                            send_message({
+                                "peer": peer,
+                                "photo": ph,
+                                "path": p,
+                                "message": None
+                            })
+                            BulletinHelper.show_success("done")
+                            self._del_later(p)
+                        else:
+                            BulletinHelper.show_error("err send")
+                            if p: os.remove(p)
+                    else:
+                        BulletinHelper.show_error("no tmp")
+                except Exception as e:
+                    log(f"[AIGen] fail: {e}\n{traceback.format_exc()}")
+                    BulletinHelper.show_error(f"fail: {str(e)}")
+            else:
+                BulletinHelper.show_error(err or "???")
+        run_on_ui_thread(done)
+
+__id__ = "ai_image_generator"
+__name__ = "AI Image Generator"
+__description__ = "Generate images from text using AI. Use: .img [prompt]"
+__author__ = "@DRR_R2"
+__version__ = "1.0.0"
+__min_version__ = "11.12.0"
+__icon__ = "PersikEmojis/10"
